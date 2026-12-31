@@ -9,7 +9,8 @@
   func defaultMetadatabase(
     logger: Logger,
     url: URL,
-    configuration: Configuration
+    configuration: Configuration,
+    encryption: SyncEngine.MetadatabaseEncryption? = nil
   ) throws -> any DatabaseWriter {
     logger.debug(
       """
@@ -27,20 +28,38 @@
 
     var metadatabaseConfiguration = Configuration()
     metadatabaseConfiguration.observesSuspensionNotifications = configuration.observesSuspensionNotifications
-    let metadatabase: any DatabaseWriter =
-      if url.isInMemory {
-        try DatabaseQueue(
-          path: url.absoluteString,
-          configuration: metadatabaseConfiguration
-        )
-      } else {
-        try DatabasePool(
-          path: url.path(percentEncoded: false),
-          configuration: metadatabaseConfiguration
-        )
-      }
+    let metadatabase = try openMetadatabase(
+      at: url, configuration: metadatabaseConfiguration, encryption: encryption
+    )
     try migrate(metadatabase: metadatabase)
     return metadatabase
+  }
+
+  @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+  func openMetadatabase(
+    at url: URL,
+    configuration: Configuration,
+    encryption: SyncEngine.MetadatabaseEncryption?
+  ) throws -> any DatabaseWriter {
+    var configuration = configuration
+    if let encryption {
+      #if canImport(GRDBSQLCipher)
+        guard !url.isInMemory else {
+          throw SyncEngine.MetadatabaseEncryptionError.fileBackedDatabaseRequired
+        }
+        configuration.prepareDatabase { db in
+          try db.usePassphrase(encryption.passphraseData())
+          try db.validateMetadatabaseEncryption(encryption)
+        }
+      #else
+        throw SyncEngine.MetadatabaseEncryptionError.sqlCipherRequired
+      #endif
+    }
+    return if url.isInMemory {
+      try DatabaseQueue(path: url.absoluteString, configuration: configuration)
+    } else {
+      try DatabasePool(path: url.path(percentEncoded: false), configuration: configuration)
+    }
   }
 
   func migrate(metadatabase: some DatabaseWriter) throws {

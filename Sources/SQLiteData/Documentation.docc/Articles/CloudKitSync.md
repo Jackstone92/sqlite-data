@@ -119,6 +119,39 @@ stored for each of your records, as well as the `CKShare` for any shared records
 See the ``GRDB/Database/attachMetadatabase(containerIdentifier:)`` for more information, as well
 as <doc:CloudKitSync#Accessing-CloudKit-metadata> below.
 
+## Encrypting the local CloudKit metadatabase
+
+The local metadatabase stores sync state, pending changes, and cached CloudKit records. When you key
+the main database with a SQLCipher build of GRDB, SQLiteData also requires a key for the local
+metadatabase. This feature requires SQLCipher 4.12 or later and a file-backed database.
+
+Use the same metadatabase configuration when attaching the database and creating the sync engine.
+Store the metadatabase passphrase under the same access policy as the main database key. A separate
+metadatabase passphrase lets you rotate the main database passphrase independently.
+
+```swift
+let encryption = SyncEngine.MetadatabaseEncryption {
+  try loadMetadatabasePassphrase()
+}
+var configuration = Configuration()
+configuration.prepareDatabase { db in
+  try db.usePassphrase(loadMainDatabasePassphrase())
+  try db.attachMetadatabase(encryption: encryption)
+}
+
+let database = try SQLiteData.defaultDatabase(configuration: configuration)
+// Run the app's database migrations.
+let syncEngine = try SyncEngine(
+  for: database,
+  tables: RemindersList.self, Reminder.self,
+  metadatabaseEncryption: encryption
+)
+```
+
+Both passphrase loaders return `Data` from the app's key storage. Pass the same container identifier
+to both calls if you override the identifier from the app's iCloud entitlements. Key or attachment
+errors stop sync setup before it starts.
+
 ## Designing your schema with synchronization in mind
 
 Distributing your app's schema across many devices is a big decision to make for your app, and

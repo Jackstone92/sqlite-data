@@ -27,6 +27,7 @@
     package let userDatabase: UserDatabase
     package let logger: Logger
     package let metadatabase: any DatabaseWriter
+    private let encryptedMetadatabaseURL: URL?
     package let tables: [any SynchronizableTable]
     package let privateTables: [any SynchronizableTable]
     let tablesByName: [String: any SynchronizableTable]
@@ -113,6 +114,44 @@
       repeat (each T2).PrimaryKey.QueryOutput: IdentifierStringConvertible,
       repeat (each T2).TableColumns.PrimaryColumn: WritableTableColumnExpression
     {
+      try self.init(
+        for: database,
+        tables: repeat (each tables),
+        privateTables: repeat (each privateTables),
+        metadatabaseEncryption: nil,
+        containerIdentifier: containerIdentifier,
+        defaultZone: defaultZone,
+        startImmediately: startImmediately,
+        delegate: delegate,
+        logger: logger
+      )
+    }
+
+    /// Initializes a sync engine with an encrypted local CloudKit metadatabase.
+    ///
+    /// Key the main database and attach the metadatabase using the same encryption configuration
+    /// in `Configuration.prepareDatabase` before initializing this engine.
+    public convenience init<
+      each T1: PrimaryKeyedTable & _SendableMetatype,
+      each T2: PrimaryKeyedTable & _SendableMetatype
+    >(
+      for database: any DatabaseWriter,
+      tables: repeat (each T1).Type,
+      privateTables: repeat (each T2).Type,
+      metadatabaseEncryption: MetadatabaseEncryption?,
+      containerIdentifier: String? = nil,
+      defaultZone: CKRecordZone = CKRecordZone(zoneName: "co.pointfree.SQLiteData.defaultZone"),
+      startImmediately: Bool? = nil,
+      delegate: (any SyncEngineDelegate)? = nil,
+      logger: Logger = isTesting
+        ? Logger(.disabled) : Logger(subsystem: "SQLiteData", category: "CloudKit")
+    ) throws
+    where
+      repeat (each T1).PrimaryKey.QueryOutput: IdentifierStringConvertible,
+      repeat (each T1).TableColumns.PrimaryColumn: WritableTableColumnExpression,
+      repeat (each T2).PrimaryKey.QueryOutput: IdentifierStringConvertible,
+      repeat (each T2).TableColumns.PrimaryColumn: WritableTableColumnExpression
+    {
       @Dependency(\.context) var context
       let containerIdentifier =
         containerIdentifier
@@ -160,7 +199,8 @@
           logger: logger,
           delegate: delegate,
           tables: allTables,
-          privateTables: allPrivateTables
+          privateTables: allPrivateTables,
+          metadatabaseEncryption: metadatabaseEncryption
         )
         try setUpSyncEngine()
         if startImmediately ?? !isTesting {
@@ -209,7 +249,8 @@
         logger: logger,
         delegate: delegate,
         tables: allTables,
-        privateTables: allPrivateTables
+        privateTables: allPrivateTables,
+        metadatabaseEncryption: metadatabaseEncryption
       )
       try setUpSyncEngine()
       if startImmediately ?? !isTesting {
@@ -229,7 +270,8 @@
       logger: Logger,
       delegate: (any SyncEngineDelegate)?,
       tables: [any SynchronizableTable],
-      privateTables: [any SynchronizableTable] = []
+      privateTables: [any SynchronizableTable] = [],
+      metadatabaseEncryption: MetadatabaseEncryption? = nil
     ) throws {
       let allTables = OrderedSet((tables + privateTables).map(HashableSynchronizedTable.init))
         .map(\.type)
@@ -269,13 +311,28 @@
       self.defaultSyncEngines = defaultSyncEngines
       self.userDatabase = userDatabase
       self.logger = logger
+      let metadatabaseURL = try URL.metadatabase(
+        databasePath: userDatabase.path,
+        containerIdentifier: container.containerIdentifier
+      )
+      #if canImport(GRDBSQLCipher)
+        try userDatabase.database.writeWithoutTransaction { db in
+          try db.validateMetadatabaseEncryption(metadatabaseEncryption)
+          if metadatabaseEncryption != nil {
+            try db.validateEncryptedMetadatabaseAttachment(at: metadatabaseURL)
+          }
+        }
+      #else
+        if metadatabaseEncryption != nil {
+          throw MetadatabaseEncryptionError.sqlCipherRequired
+        }
+      #endif
+      self.encryptedMetadatabaseURL = metadatabaseEncryption == nil ? nil : metadatabaseURL
       self.metadatabase = try defaultMetadatabase(
         logger: logger,
-        url: try URL.metadatabase(
-          databasePath: userDatabase.path,
-          containerIdentifier: container.containerIdentifier
-        ),
-        configuration: userDatabase.configuration
+        url: metadatabaseURL,
+        configuration: userDatabase.configuration,
+        encryption: metadatabaseEncryption
       )
       self.tablesByName = Dictionary(
         uniqueKeysWithValues: self.tables.map { ($0.base.tableName, $0) }
@@ -329,7 +386,9 @@
         .where { $0.name.eq(String.sqliteDataCloudKitSchemaName) }
         .select(\.file)
         .fetchOne(db)
-      if let attachedMetadatabasePath {
+      if let encryptedMetadatabaseURL {
+        try db.validateEncryptedMetadatabaseAttachment(at: encryptedMetadatabaseURL)
+      } else if let attachedMetadatabasePath {
         let metadatabaseName =
           metadatabase.path.isEmpty
           ? try URL.metadatabase(
@@ -2404,6 +2463,17 @@
     /// - Parameter containerIdentifier: The identifier of the CloudKit container used to
     /// synchronize data. Defaults to the value set in the app's entitlements.
     public func attachMetadatabase(containerIdentifier: String? = nil) throws {
+      try attachMetadatabase(containerIdentifier: containerIdentifier, encryption: nil)
+    }
+
+    /// Attaches the encrypted CloudKit metadatabase to a keyed connection.
+    ///
+    /// Call this from `Configuration.prepareDatabase` after applying the main database key.
+    public func attachMetadatabase(
+      containerIdentifier: String? = nil,
+      encryption: SyncEngine.MetadatabaseEncryption?
+    ) throws {
+      try validateMetadatabaseEncryption(encryption)
       @Dependency(\.context) var context
       let containerIdentifier =
         containerIdentifier
@@ -2414,7 +2484,10 @@
         throw SyncEngine.SchemaError.noCloudKitContainer
       }
 
-      let databasePath = try PragmaDatabaseList.select(\.file).fetchOne(self)
+      let databasePath = try PragmaDatabaseList
+        .where { $0.name.eq("main") }
+        .select(\.file)
+        .fetchOne(self)
       guard let databasePath else {
         struct PathError: Error {}
         throw SyncEngine.SchemaError(
@@ -2428,20 +2501,21 @@
         databasePath: databasePath,
         containerIdentifier: containerIdentifier
       )
-      let path = url.isInMemory ? url.absoluteString : url.path(percentEncoded: false)
-      let database: any DatabaseWriter =
-        url.isInMemory
-        ? try DatabaseQueue(path: path)
-        : try DatabasePool(path: path)
-      _ = try database.read { db in
-        try #sql("SELECT 1").execute(db)
+      if let encryption {
+        try attachEncryptedMetadatabase(at: url, encryption: encryption)
+      } else {
+        let database = try openMetadatabase(at: url, configuration: Configuration(), encryption: nil)
+        try database.read { db in
+          try #sql("SELECT 1").execute(db)
+        }
+        let path = url.isInMemory ? url.absoluteString : url.path(percentEncoded: false)
+        try #sql(
+          """
+          ATTACH DATABASE \(bind: path) AS \(quote: .sqliteDataCloudKitSchemaName)
+          """
+        )
+        .execute(self)
       }
-      try #sql(
-        """
-        ATTACH DATABASE \(bind: path) AS \(quote: .sqliteDataCloudKitSchemaName)
-        """
-      )
-      .execute(self)
     }
   }
 
