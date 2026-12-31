@@ -1,5 +1,9 @@
 public import Foundation
+#if canImport(GRDBSQLCipher)
+public import SQLCipher
+#else
 public import GRDBSQLite
+#endif
 public import StructuredQueriesCore
 
 #if !StrictDecoding

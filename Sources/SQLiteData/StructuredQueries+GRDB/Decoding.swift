@@ -1,4 +1,8 @@
+#if canImport(GRDBSQLCipher)
+import SQLCipher
+#else
 import GRDBSQLite
+#endif
 
 @usableFromInline
 func storageClassName(_ type: Int32) -> String {

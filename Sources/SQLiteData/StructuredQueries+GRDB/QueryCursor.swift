@@ -1,6 +1,10 @@
 import Foundation
 public import GRDB
+#if canImport(GRDBSQLCipher)
+import SQLCipher
+#else
 import GRDBSQLite
+#endif
 public import StructuredQueriesCore
 
 /// A cursor of a structured query.
