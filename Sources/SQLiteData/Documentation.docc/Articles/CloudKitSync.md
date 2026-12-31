@@ -152,6 +152,23 @@ Both passphrase loaders return `Data` from the app's key storage. Pass the same 
 to both calls if you override the identifier from the app's iCloud entitlements. Key or attachment
 errors stop sync setup before it starts.
 
+### Migrating an existing plaintext metadatabase
+
+Migrate each existing metadatabase before enabling encrypted sync. Stop synchronization, close all
+connections to the main database and metadatabase, and preserve a protected backup of the original
+data. The metadatabase is a separate file next to the main database, named
+`.<database-name>.metadata-<container-identifier>.sqlite`.
+
+Use [SQLCipher's plaintext export procedure](https://www.zetetic.net/sqlcipher/encrypting-plaintext-databases/)
+to copy the complete metadatabase into a new, empty database keyed with your metadatabase
+passphrase. Copying the whole database preserves migration history, pending changes, cached
+records, and serialized sync state. Keep any external files referenced by pending asset records at
+their existing locations.
+
+Reopen the export with its key and verify the schema and data before replacing the original
+metadatabase at its expected path. Keep the protected backup until the encrypted sync engine opens
+successfully. A plaintext file at that path causes encrypted sync setup to fail and stays intact.
+
 ## Designing your schema with synchronization in mind
 
 Distributing your app's schema across many devices is a big decision to make for your app, and
